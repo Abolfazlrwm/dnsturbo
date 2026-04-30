@@ -80,12 +80,15 @@ func envMB(k string, d int) int64            { return int64(envInt(k, d)) * 1024
 func envDurMS(k string, d int) time.Duration { return time.Duration(envInt(k, d)) * time.Millisecond }
 
 func loadConfig() Config {
+	// defaultCDNs := []string{
+	// 	"google.com", "cloudflare.com", "akamai.com", "amazon.com",
+	// 	"microsoft.com", "apple.com", "youtube.com", "facebook.com",
+	// 	"instagram.com", "twitter.com", "twitch.tv", "reddit.com",
+	// 	"netflix.com", "spotify.com", "github.com", "stackoverflow.com",
+	// 	"wikipedia.org", "wordpress.com", "shopify.com", "fastly.com",
+	// }
 	defaultCDNs := []string{
-		"google.com", "cloudflare.com", "akamai.com", "amazon.com",
-		"microsoft.com", "apple.com", "youtube.com", "facebook.com",
-		"instagram.com", "twitter.com", "twitch.tv", "reddit.com",
-		"netflix.com", "spotify.com", "github.com", "stackoverflow.com",
-		"wikipedia.org", "wordpress.com", "shopify.com", "fastly.com",
+		"google.com",
 	}
 	cdnStr := getenv("DNSTURBO_CDN_DOMAINS", "")
 	cdnDomains := defaultCDNs
