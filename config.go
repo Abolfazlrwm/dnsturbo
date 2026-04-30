@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -60,6 +61,21 @@ type Config struct {
 
 	// Phase 6
 	MetricsAddr string
+
+	// Phase 7 (S1): bootstrap-frame replay window. HELLO/HELLO_ACK are
+	// idempotent by design but a per-session nonce cache rejects replays of
+	// captured handshakes outside this window so an attacker cannot keep
+	// forcing ECDH work indefinitely.
+	BootstrapReplayWindow time.Duration
+
+	// Phase 7 (S4): if a client session has been SUSPECT for longer than this,
+	// the reconnect loop tears it down and re-handshakes immediately rather
+	// than waiting for the full SessionExpireAfter window.
+	SuspectFastReconnect time.Duration
+
+	// Phase 7 (T2): optional outgoing packet rate limit. 0 disables pacing.
+	PacingPPS    int
+	PacingBurst  int
 }
 
 func getenv(k, d string) string {
@@ -114,7 +130,7 @@ func loadConfig() Config {
 		MaxConnects:           envInt("DNSTURBO_MAX_CONNECTS", 64),
 		ConnectQueue:          envInt("DNSTURBO_CONNECT_QUEUE", 512),
 		ConnectTimeout:        envDurMS("DNSTURBO_CONNECT_TIMEOUT_MS", 8000),
-		UDPWorkers:            envInt("DNSTURBO_UDP_WORKERS", 1),
+		UDPWorkers:            envInt("DNSTURBO_UDP_WORKERS", maxInt(1, runtime.NumCPU())),
 		PerStreamInflight:     envInt("DNSTURBO_PER_STREAM_INFLIGHT", 32),
 		GlobalInflightPackets: int64(envInt("DNSTURBO_GLOBAL_INFLIGHT_PACKETS", 16000)),
 		GlobalInflightBytes:   envMB("DNSTURBO_GLOBAL_INFLIGHT_MB", 96),
@@ -138,6 +154,10 @@ func loadConfig() Config {
 		CDNDomains:            cdnDomains,
 		DNSPadVariance:        envInt("DNSTURBO_DNS_PAD_VARIANCE", 0),
 		MetricsAddr:           getenv("DNSTURBO_METRICS_ADDR", ""),
+		BootstrapReplayWindow: envDurMS("DNSTURBO_BOOTSTRAP_REPLAY_WINDOW_MS", 60000),
+		SuspectFastReconnect:  envDurMS("DNSTURBO_SUSPECT_FAST_RECONNECT_MS", 30000),
+		PacingPPS:             envInt("DNSTURBO_PACING_PPS", 0),
+		PacingBurst:           envInt("DNSTURBO_PACING_BURST", 64),
 	}
 }
 
@@ -163,4 +183,8 @@ type Metrics struct {
 	StreamIdleClosed, UDPRecover                    atomic.Uint64
 	// Phase 3
 	FastRetx, RTTUpdates, DelayedAcks               atomic.Uint64
+	// Phase 7
+	BootstrapReplayDrop, FastSuspectReconnect       atomic.Uint64
+	RrSweepEvicted                                  atomic.Uint64
+	PacingWaits                                     atomic.Uint64
 }

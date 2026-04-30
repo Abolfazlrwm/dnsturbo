@@ -78,6 +78,16 @@ func (t *Tunnel) handleHello(s *Session, payload []byte) {
 		return
 	}
 
+	// Phase 7 (S1): only bootstrap-replay-check the very first HELLO that
+	// would cause us to derive ECDH state. Re-sends from a legitimate client
+	// arrive with the same nonce *after* handshakeDone is true (handled
+	// above), so they bypass this gate.
+	if t.bootstrapReplaySeen(nonce) {
+		s.hsMu.Unlock()
+		t.metrics.BootstrapReplayDrop.Add(1)
+		return
+	}
+
 	priv, srvPub, err := generateX25519Keypair()
 	if err != nil {
 		s.hsMu.Unlock()

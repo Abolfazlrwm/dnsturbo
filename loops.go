@@ -54,6 +54,7 @@ func (t *Tunnel) sessionSweepLoop() {
 		case stateActive:
 			if idle > t.cfg.SessionSuspectAfter {
 				s.state.Store(stateSuspect)
+				s.suspectSince.Store(now.UnixNano())
 				t.metrics.SessionSuspect.Add(1)
 			}
 		case stateSuspect:
@@ -88,6 +89,13 @@ func (t *Tunnel) sessionSweepLoop() {
 				if s := t.getClientSession(); s != nil {
 					check(s)
 				}
+			}
+			// Phase 7 (S3): proactively reap closed streams from the
+			// round-robin list. The sender already does this lazily during
+			// rrPullOne, but under low traffic + high stream churn the list
+			// can grow unbounded between visits.
+			if removed := t.rrSweep(); removed > 0 {
+				t.metrics.RrSweepEvicted.Add(uint64(removed))
 			}
 		case <-t.ctx.Done():
 			return
@@ -191,6 +199,18 @@ func (t *Tunnel) clientReconnectLoop() {
 		case <-time.After(2 * time.Second):
 		}
 		s := t.getClientSession()
+		// Phase 7 (S4): if the session has been SUSPECT for longer than the
+		// fast-reconnect threshold, tear it down now instead of waiting for
+		// the full SessionExpireAfter window. This catches "server restarted
+		// silently" cases where no further packets arrive to drive expiry.
+		if s != nil && s.state.Load() == stateSuspect && t.cfg.SuspectFastReconnect > 0 {
+			ts := s.suspectSince.Load()
+			if ts != 0 && time.Since(time.Unix(0, ts)) > t.cfg.SuspectFastReconnect {
+				t.metrics.FastSuspectReconnect.Add(1)
+				t.closeSession(s)
+				s = nil
+			}
+		}
 		if s != nil && s.state.Load() != stateExpired && !s.nonceWrapped.Load() {
 			backoff = time.Second
 			continue

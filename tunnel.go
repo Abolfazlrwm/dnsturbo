@@ -78,8 +78,19 @@ type Tunnel struct {
 
 	// UDP ASSOCIATE relay: maps an ephemeral SID to the response channel of
 	// the udpAssocRelay goroutine that allocated it.
-	udpRespChans sync.Map    // key: uint16, value: chan []byte
+	udpRespChans sync.Map // key: uint16, value: chan []byte
 	udpSIDSeq    atomic.Uint32
+
+	// Phase 7 (S1): bootstrap-frame replay cache. Keys are the 16-byte HELLO
+	// nonces; values are the expiry deadline. Reject repeats inside the
+	// window so a captured handshake cannot be replayed indefinitely to
+	// force ECDH work on the server.
+	bootstrapReplay sync.Map // key: [16]byte, value: time.Time
+
+	// Phase 7 (T2): token-bucket pacer state. Only used when PacingPPS > 0.
+	pacerMu       sync.Mutex
+	pacerTokens   float64
+	pacerLastFill time.Time
 }
 
 func NewTunnel(cfg Config, isServer bool) (*Tunnel, error) {
@@ -127,6 +138,34 @@ func (t *Tunnel) rrRegister(st *Stream) {
 	}
 	t.rrList = append(t.rrList, st)
 	t.rrMu.Unlock()
+}
+
+// rrSweep evicts streams from rrList whose state is CLOSED and whose sendCh
+// is empty. The sender already does this lazily in rrPullOne, but lazy reap
+// only fires when sendLoop walks the list — under churn with low traffic
+// rrList can grow unbounded. Returns the number of streams removed.
+func (t *Tunnel) rrSweep() int {
+	t.rrMu.Lock()
+	defer t.rrMu.Unlock()
+	if len(t.rrList) == 0 {
+		return 0
+	}
+	keep := t.rrList[:0]
+	removed := 0
+	for _, st := range t.rrList {
+		if st.isClosed() && len(st.sendCh) == 0 {
+			removed++
+			continue
+		}
+		keep = append(keep, st)
+	}
+	t.rrList = keep
+	if len(t.rrList) == 0 {
+		t.rrIdx = 0
+	} else if t.rrIdx >= len(t.rrList) {
+		t.rrIdx %= len(t.rrList)
+	}
+	return removed
 }
 
 // rrDeregister removes st from the round-robin scheduler. The caller is
@@ -380,6 +419,81 @@ func (t *Tunnel) packRR(frames *[]Frame, total *int, sess *Session) {
 
 func isHelloFrame(typ byte) bool { return typ == pktHello || typ == pktHelloAck }
 
+// bootstrapReplaySeen records nonce and reports whether it was seen inside
+// the configured window. Returns true when the nonce should be rejected as
+// a replay. Window <= 0 disables the check.
+func (t *Tunnel) bootstrapReplaySeen(nonce [16]byte) bool {
+	win := t.cfg.BootstrapReplayWindow
+	if win <= 0 {
+		return false
+	}
+	now := time.Now()
+	if v, ok := t.bootstrapReplay.Load(nonce); ok {
+		if exp, ok := v.(time.Time); ok && exp.After(now) {
+			return true
+		}
+	}
+	t.bootstrapReplay.Store(nonce, now.Add(win))
+	// Opportunistic sweep: walk a few entries and drop expired ones so the
+	// map cannot grow without bound under sustained replay attempts.
+	swept := 0
+	t.bootstrapReplay.Range(func(k, v any) bool {
+		swept++
+		if swept > 32 {
+			return false
+		}
+		if exp, ok := v.(time.Time); ok && !exp.After(now) {
+			t.bootstrapReplay.Delete(k)
+		}
+		return true
+	})
+	return false
+}
+
+// pacerWait blocks the caller until a token is available, when PacingPPS > 0.
+// Implements a simple token bucket: tokens refill at PacingPPS per second up
+// to a burst cap, and each outgoing packet consumes one token.
+func (t *Tunnel) pacerWait() {
+	if t.cfg.PacingPPS <= 0 {
+		return
+	}
+	burst := float64(t.cfg.PacingBurst)
+	if burst < 1 {
+		burst = 1
+	}
+	rate := float64(t.cfg.PacingPPS)
+	for {
+		t.pacerMu.Lock()
+		now := time.Now()
+		if t.pacerLastFill.IsZero() {
+			t.pacerLastFill = now
+			t.pacerTokens = burst
+		} else {
+			elapsed := now.Sub(t.pacerLastFill).Seconds()
+			t.pacerTokens += elapsed * rate
+			if t.pacerTokens > burst {
+				t.pacerTokens = burst
+			}
+			t.pacerLastFill = now
+		}
+		if t.pacerTokens >= 1 {
+			t.pacerTokens -= 1
+			t.pacerMu.Unlock()
+			return
+		}
+		// Need to wait for the next token.
+		need := 1 - t.pacerTokens
+		wait := time.Duration(need / rate * float64(time.Second))
+		t.pacerMu.Unlock()
+		t.metrics.PacingWaits.Add(1)
+		select {
+		case <-time.After(wait):
+		case <-t.ctx.Done():
+			return
+		}
+	}
+}
+
 func (t *Tunnel) sendOne(frames []Frame) {
 	if len(frames) == 0 {
 		return
@@ -446,6 +560,12 @@ func (t *Tunnel) sendOne(frames []Frame) {
 	if udp == nil {
 		return
 	}
+	// Phase 7 (T2): optional outgoing-packet pacer. Disabled when PacingPPS
+	// is 0 (the default). Skip pacing for HELLO so handshakes are not
+	// throttled by an aggressive bucket configuration.
+	if !bootstrap {
+		t.pacerWait()
+	}
 	n, err := udp.WriteToUDP(wire, addr)
 	if err != nil {
 		t.metrics.QueueDrop.Add(1)
@@ -490,7 +610,11 @@ func (t *Tunnel) udpReadLoop() {
 			}
 			continue
 		}
-		if n <= 0 {
+		// S5: drop runt packets before dispatch — wire header is 8 bytes,
+		// the smallest legal frame adds the 5-byte inner header plus AEAD
+		// overhead, so anything below 8 bytes can never decode.
+		if n < 8 {
+			t.metrics.ParseDrop.Add(1)
 			continue
 		}
 		p := make([]byte, n)
@@ -583,6 +707,7 @@ func (t *Tunnel) handleUDP(p []byte, addr *net.UDPAddr) {
 	s.touch()
 	if s.state.Load() == stateSuspect {
 		s.state.Store(stateActive)
+		s.suspectSince.Store(0)
 	}
 
 	// Parse every inner frame first; dispatch DATA before control so that

@@ -26,6 +26,9 @@ type Session struct {
 
 	txSeq  atomic.Uint32
 	lastRx atomic.Int64
+	// Phase 7 (S4): unix-nanos when the session entered stateSuspect.
+	// 0 means "not currently suspect"; transitions back to ACTIVE clear it.
+	suspectSince atomic.Int64
 
 	mu              sync.RWMutex
 	streams         map[uint16]*Stream

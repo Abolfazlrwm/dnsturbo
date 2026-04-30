@@ -520,6 +520,20 @@ func (t *Tunnel) handleAck(s *Session, sid uint16, payload []byte) {
 	// advances. Slow start (cwnd < ssthresh): +1 per ACK, doubling per RTT.
 	// Congestion avoidance: +1/cwnd per ACK, ~+1 per RTT (AIMD).
 	if advanced {
+		// Phase 7 (T3): if the path is fast (SRTT < 50ms) and we're still in
+		// slow start, lift ssthresh to a more aggressive value so a short
+		// flight finishes near line rate instead of pacing through small
+		// exponential steps. Only applied once, while the stream has not yet
+		// suffered a loss (cwnd has not been clipped by ssthresh).
+		if st.srtt > 0 && st.srtt < 50*time.Millisecond && st.cwnd < st.ssthresh {
+			target := float64(t.cfg.PerStreamInflight)
+			if target < 64 {
+				target = 64
+			}
+			if target > st.ssthresh {
+				st.ssthresh = target
+			}
+		}
 		if st.cwnd < st.ssthresh {
 			st.cwnd += 1.0
 		} else {
