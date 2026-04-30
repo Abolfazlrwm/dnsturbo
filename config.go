@@ -136,7 +136,7 @@ func loadConfig() Config {
 		DelayedAckMs:          envDurMS("DNSTURBO_DELAYED_ACK_MS", 40),
 		FastRetxDupAck:        envInt("DNSTURBO_FAST_RETX_DUP_ACK", 3),
 		CDNDomains:            cdnDomains,
-		DNSPadVariance:        envInt("DNSTURBO_DNS_PAD_VARIANCE", 32),
+		DNSPadVariance:        envInt("DNSTURBO_DNS_PAD_VARIANCE", 0),
 		MetricsAddr:           getenv("DNSTURBO_METRICS_ADDR", ""),
 	}
 }
