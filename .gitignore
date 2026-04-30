@@ -1,0 +1,38 @@
+# Binaries
+dnsturbo
+dnsturbo.exe
+dnsturbo.dll
+*.so
+*.dylib
+
+# Test binaries
+*.test
+*.out
+
+# Go build cache
+.cache/
+.go-build/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+*.sublime-workspace
+*.sublime-project
+
+# Environment
+.env
+.env.local
+*.pem
+*.key
+
+# OS-specific
+Thumbs.db
+.DS_Store
+
+# Temporary files
+*.tmp
+*.log
